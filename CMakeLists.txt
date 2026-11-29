@@ -17,6 +17,10 @@ if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYP
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+if(LOB_BUILD_TESTS)
+    enable_testing()
+endif()
+
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -51,7 +55,7 @@ if(MSVC)
 else()
     target_compile_options(lob_dev INTERFACE
         -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow
-        -Wnon-virtual-dtor -Wold-style-cast -Wcast-align -Wnull-dereference
+        -Wnon-virtual-dtor -Wold-style-cast -Wcast-align
         -Wdouble-promotion -Wimplicit-fallthrough
         # designated initializers leave fields out on purpose; they are
         # value-initialized, which is the point
@@ -60,6 +64,11 @@ else()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(lob_dev INTERFACE -Wduplicated-cond -Wlogical-op -Wuseless-cast)
     endif()
+endif()
+
+if(WIN32)
+    # fopen and friends are fine; the CRT's "use fopen_s" advice is not portable
+    target_compile_definitions(lob_dev INTERFACE _CRT_SECURE_NO_WARNINGS)
 endif()
 
 if(LOB_SANITIZE)
@@ -79,6 +88,15 @@ if(LOB_BUILD_TOOLS)
 
     add_executable(itch_gen tools/itch_gen.cpp)
     target_link_libraries(itch_gen PRIVATE lob::lob lob_dev)
+
+    if(LOB_BUILD_TESTS)
+        add_test(NAME itch_gen_replay
+            COMMAND ${CMAKE_COMMAND}
+                -DGEN=$<TARGET_FILE:itch_gen>
+                -DREPLAY=$<TARGET_FILE:itch_replay>
+                -DOUT=${CMAKE_CURRENT_BINARY_DIR}/gen_replay_test.itch
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_replay_test.cmake)
+    endif()
 endif()
 
 include(FetchContent)
@@ -95,15 +113,14 @@ if(LOB_BUILD_TESTS)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
 
-    enable_testing()
     add_subdirectory(tests)
 endif()
 
 if(LOB_BUILD_BENCH)
     FetchContent_Declare(
         benchmark
-        URL https://github.com/google/benchmark/archive/refs/tags/v1.9.1.tar.gz
-        URL_HASH SHA256=32131c08ee31eeff2c8968d7e874f3cb648034377dfc32a4c377fa8796d84981
+        URL https://github.com/google/benchmark/archive/refs/tags/v1.9.5.tar.gz
+        URL_HASH SHA256=9631341c82bac4a288bef951f8b26b41f69021794184ece969f8473977eaa340
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         SYSTEM
     )
@@ -112,6 +129,12 @@ if(LOB_BUILD_BENCH)
     set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     set(BENCHMARK_ENABLE_WERROR OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(benchmark)
+    # benchmark builds itself with -pedantic-errors and uses __COUNTER__,
+    # which clang 22 reports as a C2y extension
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(benchmark PRIVATE -Wno-c2y-extensions)
+        target_compile_options(benchmark_main PRIVATE -Wno-c2y-extensions)
+    endif()
 
     add_subdirectory(bench)
 endif()

@@ -1,42 +1,117 @@
-cmake_minimum_required(VERSION 3.30)
+cmake_minimum_required(VERSION 3.25)
 
 project(
-	lob
-	VERSION 0.1.0
-	DESCRIPTION "High frequency limit orderbook simulator"
-	LANGUAGES CXX
+    lob
+    VERSION 0.2.0
+    DESCRIPTION "Limit order book matching engine and ITCH 5.0 replay"
+    LANGUAGES CXX
 )
+
+option(LOB_BUILD_TESTS    "Build unit tests"            ${PROJECT_IS_TOP_LEVEL})
+option(LOB_BUILD_BENCH    "Build benchmarks"            ${PROJECT_IS_TOP_LEVEL})
+option(LOB_BUILD_TOOLS    "Build the ITCH replay tool"  ${PROJECT_IS_TOP_LEVEL})
+option(LOB_BUILD_EXAMPLES "Build the demo"              ${PROJECT_IS_TOP_LEVEL})
+set(LOB_SANITIZE "" CACHE STRING "Sanitizers for our own targets, e.g. address,undefined or thread")
+
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-if(MSVC)
-	add_compile_options(
-		/W4
-		/permissive-
-		/EHsc
-		/utf-8
-		/Zc:preprocessor
-	)
+# the library: header only, C++26 (GCC 16 or clang 22 and newer)
+add_library(lob INTERFACE)
+add_library(lob::lob ALIAS lob)
+target_include_directories(lob INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_compile_features(lob INTERFACE cxx_std_26)
 
-	add_compile_definitions(
-		NOMINMAX
-		WIN32_LEAN_AND_MEAN
-	)
-else()
-	add_compile_options(
-		-Wall
-		-Wextra
-		-Wpedantic
-		-Wconversion
-		-Wshadow
-	)
+# C++26 static reflection. GCC 16 has it behind -freflection; clang does not
+# ship it yet, and meta.hpp falls back to a reflection-free path there.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS -freflection)
+check_cxx_source_compiles("#include <meta>
+constexpr bool same = ^^int == ^^int;
+int main() { return same ? 0 : 1; }" LOB_COMPILER_HAS_REFLECTION)
+unset(CMAKE_REQUIRED_FLAGS)
+if(LOB_COMPILER_HAS_REFLECTION)
+    target_compile_options(lob INTERFACE -freflection)
 endif()
 
-file(GLOB_RECURSE sources
-  "${CMAKE_SOURCE_DIR}/src/*.cpp"
-)
+# warnings and sanitizers for targets in this repo only; consumers of the
+# library don't inherit them
+add_library(lob_dev INTERFACE)
+if(MSVC)
+    target_compile_options(lob_dev INTERFACE /W4 /permissive- /EHsc /utf-8 /Zc:preprocessor)
+    target_compile_definitions(lob_dev INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
+else()
+    target_compile_options(lob_dev INTERFACE
+        -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow
+        -Wnon-virtual-dtor -Wold-style-cast -Wcast-align -Wnull-dereference
+        -Wdouble-promotion -Wimplicit-fallthrough
+        # designated initializers leave fields out on purpose; they are
+        # value-initialized, which is the point
+        -Wno-missing-field-initializers
+    )
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(lob_dev INTERFACE -Wduplicated-cond -Wlogical-op -Wuseless-cast)
+    endif()
+endif()
 
-add_executable(lob ${sources})
+if(LOB_SANITIZE)
+    target_compile_options(lob_dev INTERFACE -fsanitize=${LOB_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+    target_link_options(lob_dev INTERFACE -fsanitize=${LOB_SANITIZE})
+endif()
+
+if(LOB_BUILD_EXAMPLES)
+    add_executable(lob_demo examples/demo.cpp)
+    target_link_libraries(lob_demo PRIVATE lob::lob lob_dev)
+endif()
+
+if(LOB_BUILD_TOOLS)
+    add_executable(itch_replay tools/itch_replay.cpp)
+    target_include_directories(itch_replay PRIVATE bench/support)
+    target_link_libraries(itch_replay PRIVATE lob::lob lob_dev)
+
+    add_executable(itch_gen tools/itch_gen.cpp)
+    target_link_libraries(itch_gen PRIVATE lob::lob lob_dev)
+endif()
+
+include(FetchContent)
+
+if(LOB_BUILD_TESTS)
+    FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
+        URL_HASH SHA256=7b42b4d6ed48810c5362c265a17faebe90dc2373c885e5216439d37927f02926
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SYSTEM
+    )
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(LOB_BUILD_BENCH)
+    FetchContent_Declare(
+        benchmark
+        URL https://github.com/google/benchmark/archive/refs/tags/v1.9.1.tar.gz
+        URL_HASH SHA256=32131c08ee31eeff2c8968d7e874f3cb648034377dfc32a4c377fa8796d84981
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SYSTEM
+    )
+    set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
+    set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(BENCHMARK_ENABLE_WERROR OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(benchmark)
+
+    add_subdirectory(bench)
+endif()

@@ -7,6 +7,7 @@ add_executable(lob_tests
     test_itch.cpp
     test_spsc_queue.cpp
     test_meta.cpp
+    test_id_map.cpp
 )
 target_link_libraries(lob_tests PRIVATE lob::lob lob_dev GTest::gtest_main)
 

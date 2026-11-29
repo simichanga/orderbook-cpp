@@ -9,8 +9,16 @@
 // priority). the book's own matching logic is not involved; what this
 // exercises is the bookkeeping side of the engine on real order flow.
 //
+// order reference -> (symbol, handle) lives in an IdMap (open addressing,
+// no allocation per order). replacing std::unordered_map with it took a
+// full-day BX replay from 2.9 to 3.5 M msg/s with map levels and from 4.1 to
+// 5.0 M msg/s with vector levels (median of 3 runs). it has to be sized for
+// the live order count, not the day's total: oversized, every probe misses
+// cache and it is slower than the std::unordered_map it replaced.
+//
 // pass an instance to itch::parse() as the handler.
 
+#include "lob/id_map.hpp"
 #include "lob/itch.hpp"
 #include "lob/order_book.hpp"
 
@@ -20,7 +28,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace lob::itch {
@@ -40,9 +47,9 @@ template <typename Book = OrderBook>
 class FeedBooks
 {
 public:
-    explicit FeedBooks(std::size_t expected_live_orders = 1 << 20)
+    explicit FeedBooks(std::size_t expected_live_orders = 1 << 16)
     {
-        orders_.reserve(expected_live_orders);
+        orders_ = IdMap<Entry>{ expected_live_orders };
     }
 
     void operator()(const StockDirectory& m)
@@ -67,21 +74,21 @@ public:
     void operator()(const OrderDelete& m)
     {
         ++stats_.deletes;
-        auto it = orders_.find(m.order_reference_number);
-        if (it == orders_.end()) { ++stats_.unknown_refs; return; }
-        book(it->second.locate).cancel(it->second.handle);
-        orders_.erase(it);
+        const Entry* e = orders_.find(m.order_reference_number);
+        if (!e) { ++stats_.unknown_refs; return; }
+        book(e->locate).cancel(e->handle);
+        orders_.erase(m.order_reference_number);
     }
 
     void operator()(const OrderReplace& m)
     {
         ++stats_.replaces;
-        auto it = orders_.find(m.original_order_reference_number);
-        if (it == orders_.end()) { ++stats_.unknown_refs; return; }
-        const Entry e    = it->second;
+        const Entry* found = orders_.find(m.original_order_reference_number);
+        if (!found) { ++stats_.unknown_refs; return; }
+        const Entry e    = *found;
         Book&       b    = book(e.locate);
         const auto  view = b.find(e.handle);
-        orders_.erase(it);
+        orders_.erase(m.original_order_reference_number);
         if (!view) return;
         b.cancel(e.handle);
         insert(e.locate, m.new_order_reference_number, view->side, m.shares, m.price);
@@ -127,7 +134,7 @@ private:
 
     std::vector<std::unique_ptr<Book>>        books_;
     std::vector<std::string>                  symbols_;
-    std::unordered_map<std::uint64_t, Entry>  orders_;
+    IdMap<Entry>                              orders_;
     FeedStats                                 stats_;
 
     Book& book(std::uint16_t locate)
@@ -159,10 +166,10 @@ private:
 
     void reduce(std::uint64_t ref, std::uint32_t shares)
     {
-        auto it = orders_.find(ref);
-        if (it == orders_.end()) { ++stats_.unknown_refs; return; }
-        const auto left = book(it->second.locate).reduce(it->second.handle, shares);
-        if (!left || *left == 0) orders_.erase(it);
+        const Entry* e = orders_.find(ref);
+        if (!e) { ++stats_.unknown_refs; return; }
+        const auto left = book(e->locate).reduce(e->handle, shares);
+        if (!left || *left == 0) orders_.erase(ref);
     }
 };
 

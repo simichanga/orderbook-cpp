@@ -2,7 +2,11 @@
 // per-message apply latency.
 //
 //   itch_replay <file> [--levels map|vector] [--symbol AAPL] [--dump N]
-//               [--no-timing] [--cpu N]
+//               [--until HH:MM:SS] [--no-timing] [--cpu N]
+//
+// --until stops at the first message stamped at or after that time (ITCH
+// timestamps are nanoseconds since midnight, US Eastern), which is how to
+// look at a book mid-session; by the close every book is empty.
 //
 // the file must be uncompressed (gunzip the Nasdaq sample first).
 //
@@ -41,7 +45,19 @@ struct Options
     std::uint64_t    dump   = 0;
     bool             timing = true;
     int              cpu    = -1;
+    std::uint64_t    until  = ~std::uint64_t{ 0 }; // ns since midnight
 };
+
+std::uint64_t parse_time(std::string_view t)
+{
+    unsigned h = 0, m = 0, s = 0;
+    if (std::sscanf(std::string{ t }.c_str(), "%u:%u:%u", &h, &m, &s) < 2)
+    {
+        std::println(stderr, "--until wants HH:MM[:SS]");
+        std::exit(2);
+    }
+    return ((h * 60ull + m) * 60ull + s) * 1'000'000'000ull;
+}
 
 // times each order message as it is applied; everything else is forwarded
 template <typename Book>
@@ -49,13 +65,24 @@ struct TimedFeed
 {
     FeedBooks<Book>& feed;
     bool             timing;
+    std::uint64_t    until;
+    bool             stopped = false;
+    std::uint64_t    last_ns = 0;
     // index by message type letter
     std::array<Histogram*, 128> hist{};
+
+    [[nodiscard]] bool done() const noexcept { return stopped; }
 
     template <typename M>
         requires HandlesMessage<FeedBooks<Book>, M>
     void operator()(const M& m)
     {
+        if (stopped || m.header.timestamp.ns >= until)
+        {
+            stopped = true;
+            return;
+        }
+        last_ns = m.header.timestamp.ns;
         Histogram* h = hist[static_cast<unsigned char>(M::kType)];
         if (timing && h)
         {
@@ -122,9 +149,9 @@ int run(const Options& opt)
 {
     const double tpn = opt.timing ? calibrate_ticks_per_ns() : 1.0;
 
-    FeedBooks<Book> feed{ 1 << 22 };
+    FeedBooks<Book> feed;
     Histogram       h_add, h_exec, h_cancel, h_delete, h_replace;
-    TimedFeed<Book> timed{ feed, opt.timing };
+    TimedFeed<Book> timed{ feed, opt.timing, opt.until };
     timed.hist['A'] = timed.hist['F'] = &h_add;
     timed.hist['E'] = timed.hist['C'] = &h_exec;
     timed.hist['X'] = &h_cancel;
@@ -138,7 +165,12 @@ int run(const Options& opt)
 
     std::println("file        {} ({:.2f} GB)", opt.path, static_cast<double>(bytes) / 1e9);
     std::println("levels      {}", opt.levels);
-    std::println("messages    {} total, {} applied to books, {} malformed", total.messages, total.decoded, total.malformed);
+    std::println("messages    {} read, {} applied to books, {} malformed", total.messages, total.decoded, total.malformed);
+    if (timed.stopped)
+    {
+        const auto s = timed.last_ns / 1'000'000'000;
+        std::println("stopped     at {:02}:{:02}:{:02} (--until)", s / 3600, s / 60 % 60, s % 60);
+    }
     std::println("wall time   {:.2f} s, {:.1f} M msg/s{}", secs, static_cast<double>(total.messages) / secs / 1e6,
                  opt.timing ? " (with per-message timing on)" : "");
 
@@ -185,7 +217,7 @@ int run(const Options& opt)
             std::println("{}: no book", opt.symbol);
         else
         {
-            std::println("{} at end of file (top 5 levels)", opt.symbol);
+            std::println("{} when the replay stopped (top 5 levels)", opt.symbol);
             auto print_side = [](const char* name, const auto& l) {
                 std::println("  {} {:>10}.{:04} x {:>8} ({} orders)", name, l.price / 10'000, l.price % 10'000,
                              l.quantity, l.orders);
@@ -222,13 +254,14 @@ int main(int argc, char** argv)
         else if (a == "--symbol") opt.symbol = next();
         else if (a == "--dump") opt.dump = std::strtoull(next(), nullptr, 10);
         else if (a == "--no-timing") opt.timing = false;
+        else if (a == "--until") opt.until = parse_time(next());
         else if (a == "--cpu") opt.cpu = std::atoi(next());
         else if (!opt.path) opt.path = argv[i];
         else { std::println(stderr, "unexpected argument {}", a); return 2; }
     }
     if (!opt.path)
     {
-        std::println(stderr, "usage: {} <itch-file> [--levels map|vector] [--symbol SYM] [--dump N] [--no-timing] [--cpu N]",
+        std::println(stderr, "usage: {} <itch-file> [--levels map|vector] [--symbol SYM] [--dump N] [--until HH:MM:SS] [--no-timing] [--cpu N]",
                      argv[0]);
         return 2;
     }

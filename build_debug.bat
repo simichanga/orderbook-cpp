@@ -1,11 +1,3 @@
 @echo off
-setlocal
-
-cmake -S . ^
-	-B build/debug ^
-	-G Ninja ^
-	-DCMAKE_BUILD_TYPE=Debug
-
-cmake --build build/debug
-
-endlocal
+rem debug build with clang (see CMakePresets.json for the other presets)
+cmake --preset clang-debug && cmake --build --preset clang-debug

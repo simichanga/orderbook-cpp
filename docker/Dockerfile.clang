@@ -1,0 +1,22 @@
+# build environment with clang 22 and libc++ on Ubuntu 24.04, the same
+# setup the clang CI job uses.
+#
+#   docker build -t lob-clang22 -f docker/Dockerfile.clang docker
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates wget gnupg lsb-release software-properties-common ninja-build \
+ && wget -q https://apt.llvm.org/llvm.sh && bash llvm.sh 22 && rm llvm.sh \
+ && apt-get install -y --no-install-recommends libc++-22-dev libc++abi-22-dev \
+ && ln -s /usr/bin/clang-22 /usr/local/bin/clang \
+ && ln -s /usr/bin/clang++-22 /usr/local/bin/clang++ \
+ && rm -rf /var/lib/apt/lists/*
+
+# Ubuntu's cmake 3.28 does not know cxx_std_26 for clang
+RUN wget -qO- https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz \
+  | tar xz -C /opt \
+ && ln -s /opt/cmake-3.31.6-linux-x86_64/bin/cmake /usr/local/bin/cmake \
+ && ln -s /opt/cmake-3.31.6-linux-x86_64/bin/ctest /usr/local/bin/ctest
+
+ENV CC=clang CXX=clang++ CXXFLAGS=-stdlib=libc++

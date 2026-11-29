@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gcc:
+    name: gcc 16 / ${{ matrix.preset }}
+    runs-on: ubuntu-24.04
+    container: gcc:16
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [gcc-asan, gcc-release, gcc-tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
+      - name: configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: build
+        run: cmake --build --preset ${{ matrix.preset }}
+      - name: test
+        run: ctest --preset ${{ matrix.preset }}
+      - name: demo
+        if: matrix.preset == 'gcc-release'
+        run: ./build/gcc-release/lob_demo
+
+  clang:
+    name: clang 22 / ${{ matrix.preset }}
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXXFLAGS: -stdlib=libc++
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [clang-asan, clang-release]
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 22
+          sudo apt-get install -y --no-install-recommends ninja-build libc++-22-dev libc++abi-22-dev
+          sudo ln -sf /usr/bin/clang-22 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
+      - name: configure
+        run: cmake --preset ${{ matrix.preset }}
+      - name: build
+        run: cmake --build --preset ${{ matrix.preset }}
+      - name: test
+        run: ctest --preset ${{ matrix.preset }}

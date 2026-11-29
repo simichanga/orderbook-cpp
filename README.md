@@ -17,7 +17,7 @@ I wrote it to learn how exchange matching engines are put together and to have s
 
 ## Building
 
-Needs a C++26 compiler: GCC 16 or clang 22. Older ones are missing structured binding packs, which the ITCH decoder depends on.
+Needs a C++26 compiler (GCC 16 or clang 22; older ones are missing structured binding packs, which the ITCH decoder depends on), CMake 3.30 or newer, and Ninja.
 
 ```
 cmake --preset gcc-release        # or clang-release, gcc-asan, gcc-tsan, clang-asan, ...
@@ -26,7 +26,7 @@ ctest --preset gcc-release
 ./build/gcc-release/lob_demo
 ```
 
-On Windows, `build_debug.bat` and `build_release.bat` use the clang presets. If you don't have GCC 16 there is a Dockerfile with it:
+On Windows, `build_debug.bat` and `build_release.bat` use the clang presets. If you don't have GCC 16 there is a Dockerfile with it (and `docker/Dockerfile.clang` for clang 22 with libc++, the same setup as CI):
 
 ```
 docker build -t lob-gcc16 docker
@@ -96,6 +96,46 @@ What I take from it:
 - **The sorted vector wins at the top of the book.** Levels are contiguous and the best one is `back()`, so taking out the touch is a `pop_back` and a sweep walks memory linearly; it is the fastest for creating and destroying the best level (MatchOne/1) and 2x faster than the map on a 50-level sweep. It falls apart for inserts deep in a big book (3.4 us at 4096 levels, from shifting the elements above), which is why it scans a few levels from the top before falling back to binary search.
 - **`std::map` is never the best**, but it is never pathological either, and it makes no assumptions about prices. Its weak spot is level creation and destruction: every new level is a node allocation (MatchOne/1 vs MatchOne/100 is that allocation). It stays the default because replaying a feed needs a storage that works for any symbol without configuration.
 - **Matching itself costs about the same everywhere** (the "match" rows in the latency table): once the best level is found, walking its FIFO is the same intrusive list in all three.
+
+### Replaying a real trading day
+
+Nasdaq publishes full-day ITCH 5.0 sample files at [emi.nasdaq.com/ITCH](https://emi.nasdaq.com/ITCH/). The numbers below are for the Nasdaq BX session of 30 July 2019 (`Nasdaq BX ITCH/20190730.BX_ITCH_50.gz`, 391 MB compressed, 0.84 GB raw), which is the same message format as the main Nasdaq feed at about a twelfth of the size.
+
+```
+gunzip -k data/20190730.BX_ITCH_50.gz
+./build/gcc-release/itch_replay data/20190730.BX_ITCH_50 --levels vector
+./build/gcc-release/itch_replay data/20190730.BX_ITCH_50 --until 12:00 --symbol AAPL
+```
+
+What the replay checks:
+
+- 28,734,686 messages, 0 malformed. 23.8M of them touch a book: 10.6M adds, 10.2M deletes, 2.0M replaces, 682k executions, 299k partial cancels.
+- 0 references to an order that was never added, which is what you would expect if every add, replace and delete is decoded and applied correctly.
+- All 7,497 books pass `validate()`, and at the close every one of them is empty, as it should be once the exchange has removed the day's orders.
+- Stopped at noon (`--until 12:00`), 44,058 orders are resting across 7,172 books and none of the books is crossed (best bid below best ask everywhere).
+
+Throughput, whole file, median of 3 runs, single thread, no per-message timing:
+
+| level storage | order-ref map | throughput |
+|---|---|---:|
+| map | `std::unordered_map` | 2.9 M msg/s |
+| map | `IdMap` | 3.5 M msg/s |
+| vector | `std::unordered_map` | 4.1 M msg/s |
+| vector | `IdMap` | 5.0 M msg/s |
+
+The order-ref map turns an ITCH order reference into a book and a handle. It started as `std::unordered_map`, which allocates a node per add; `IdMap` (`id_map.hpp`) is open addressing with linear probing and backward-shift deletion. My first attempt was slower than the `std::unordered_map`, because I had reserved it for millions of orders and every probe went to a cold part of a 192 MB table. Sized for the live order count (44k at midday on this file), it is the faster of the two.
+
+Time to apply one decoded message (hash lookup plus book update), vector levels, ns, timer overhead included:
+
+| message | count | p50 | p90 | p99 | p99.9 |
+|---|---:|---:|---:|---:|---:|
+| add | 10,629,593 | 190 | 310 | 530 | 1,600 |
+| execute | 681,693 | 220 | 430 | 680 | 1,300 |
+| cancel | 299,199 | 190 | 400 | 610 | 1,180 |
+| delete | 10,164,658 | 210 | 410 | 650 | 1,250 |
+| replace | 2,046,443 | 350 | 570 | 890 | 2,050 |
+
+These are two to three times the synthetic numbers above. My explanation, which I have not confirmed with hardware counters (the VM doesn't expose them): the synthetic benchmark is one hot book, while here consecutive messages hit different symbols among 7,497 books, so each message pays for a few cache misses (hash slot, order slot, price level) that the synthetic run never sees.
 
 ### SPSC queue
 

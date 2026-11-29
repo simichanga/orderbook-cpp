@@ -1,0 +1,19 @@
+# build output
+build/
+out/
+cmake-build-*/
+compile_commands.json
+*.exe
+*.pdb
+*.obj
+*.o
+
+# editors
+.idea/
+.vscode/
+*.swp
+
+# market data samples are large; keep them out of the repo
+data/
+*.itch
+*.itch.gz

@@ -8,7 +8,10 @@ jobs:
   gcc:
     name: gcc 16 / ${{ matrix.preset }}
     runs-on: ubuntu-24.04
-    container: gcc:16
+    container:
+      image: gcc:16
+      # TSan re-execs itself with ASLR off, which the default seccomp profile blocks
+      options: --security-opt seccomp=unconfined
     strategy:
       fail-fast: false
       matrix:

@@ -1,0 +1,118 @@
+# lob
+
+A limit order book in C++26: a price-time priority matching engine, a pre-trade gateway in front of it, an ITCH 5.0 decoder that rebuilds per-symbol books from Nasdaq's market data feed, and an SPSC ring buffer for moving messages between threads. Header-only, no dependencies outside the standard library (tests and benchmarks pull in GoogleTest and Google Benchmark).
+
+I wrote it to learn how exchange matching engines are put together and to have something concrete to measure, so the repo has as much benchmark and test code as engine code.
+
+## What's here
+
+- **Matching engine** (`order_book.hpp`). Limit and market orders, GTC / IOC / FOK, cancel, partial cancel (`reduce`), amend (`modify`: in place if only the size goes down, otherwise cancel and re-enter), plus depth queries. Fills are streamed to a caller-supplied sink as they happen; the engine itself does no I/O and does not allocate on the matching path.
+- **Three price-level storages** behind one `PriceLevels` concept, so the same engine code and the same tests run over each:
+  - `MapLevels`: `std::map` keyed by price, the textbook version
+  - `VectorLevels`: a sorted vector stored worst-to-best, so the best level is `back()`
+  - `TickLevels`: one slot per tick over a fixed price band, plus an occupancy bitmap
+- **Gateway** (`gateway.hpp`): sequencer, then risk check, then engine, each a compile-time policy. `OrderLimits` is a simple size limit and price collar.
+- **ITCH 5.0** (`itch.hpp`, `itch_books.hpp`): a decoder for the order-book messages of Nasdaq TotalView-ITCH 5.0, and `FeedBooks`, which maintains one book per symbol from the decoded stream. `tools/itch_replay` runs a whole trading day through it.
+- **SPSC queue** (`spsc_queue.hpp`): bounded, lock-free, wait-free, with an unpadded variant for measuring false sharing.
+
+## Building
+
+Needs a C++26 compiler: GCC 16 or clang 22. Older ones are missing structured binding packs, which the ITCH decoder depends on.
+
+```
+cmake --preset gcc-release        # or clang-release, gcc-asan, gcc-tsan, clang-asan, ...
+cmake --build --preset gcc-release
+ctest --preset gcc-release
+./build/gcc-release/lob_demo
+```
+
+On Windows, `build_debug.bat` and `build_release.bat` use the clang presets. If you don't have GCC 16 there is a Dockerfile with it:
+
+```
+docker build -t lob-gcc16 docker
+docker run --rm -v "$PWD:/src" -w /src lob-gcc16 \
+    sh -c "cmake --preset gcc-release && cmake --build --preset gcc-release && ctest --preset gcc-release"
+```
+
+## Design notes
+
+**Handles, not ids.** `submit()` returns an `OrderHandle{index, generation}` for an order that rests. The index is the order's slot in a contiguous pool (`order_pool.hpp`); the generation is bumped every time that slot is freed. So cancel is: compare the handle's generation with the slot's, then unlink. No hash map, no lookup, and a stale handle (order already filled or cancelled, slot since reused) can't touch the wrong order.
+
+**Intrusive FIFO per level.** Each price level is the head and tail of a doubly linked list threaded through the pool slots (`Order::prev/next`), so adding to the back, removing from the middle on cancel, and popping the front on a fill are all O(1) with no allocation. The pool's free list reuses the same `next` field.
+
+**Buy and sell written once.** Matching logic is `template <Side S>` with `OppositeSide<S>`, `is_better<S>` and `crosses<S>` resolved at compile time. A runtime `Side` turns into a template argument in exactly one place (`dispatch()`), and nothing below it branches on side.
+
+**Policies instead of virtual calls.** The trade sink, risk check, sequencer and level storage are all concepts plus template parameters. Everything is visible to the inliner and there is no indirect call per order. Swapping the risk check is a template argument, not a vtable.
+
+**Checking the engine.** Besides unit tests, `tests/test_differential.cpp` runs the book and a deliberately naive reference implementation (one flat vector, linear scans) side by side on random streams of submits, cancels, reduces and modifies in a narrow price band, and requires identical statuses, fills and depth at every step: 200k operations per storage. `validate()` walks the whole book and checks every structural invariant (links agree both ways, level totals match their orders, levels strictly ordered, order counts add up); the tests call it constantly. CI runs everything under ASan and UBSan, and the queue tests under TSan.
+
+**ITCH without a parser per message.** Each ITCH message is a plain struct with its members declared in wire order using wire-sized types (`Timestamp` is 6 bytes, `Price4` is 4-decimal fixed point, `Alpha<N>` is space-padded text). One generic reader walks any struct with C++26 structured binding packs (`auto& [...fields] = msg;`) and decodes each field big-endian, so adding a message type means declaring a struct. The struct sizes are computed the same way and `static_assert`ed against the lengths in the spec. Message types the handler has no overload for are skipped by length without being decoded. `describe()` prints any message; on GCC 16 it uses static reflection (P2996) to include the field names, and on clang it prints the values only.
+
+**The SPSC queue.** Head and tail are monotonic 64-bit counters, each written by one side only. The producer constructs the element and then publishes it with a release store of `tail`; the consumer's acquire load of `tail` makes the element visible before it reads it. The same pair runs the other way for slot reuse. Each side keeps a plain cached copy of the other side's counter and only reloads the atomic when the cache says full or empty, which keeps each core mostly on its own cache line. To check that the TSan test means something, I weakened the producer's release store to relaxed in a scratch copy and TSan reported the data race on the slot immediately.
+
+## Performance
+
+All numbers below are from one machine and should be read as relative, not absolute:
+
+- AMD Ryzen 5 5600X (6 cores / 12 threads), Windows 11, inside Docker Desktop's WSL2 VM (Linux 6.6)
+- GCC 16.2, `-O3` (CMake Release), benchmark thread pinned with `taskset`/`sched_setaffinity`
+- not an isolated core: the OS, Docker and a VM are all running, which shows up in the far tail (p99.99 and max)
+
+Timing is `lfence; rdtsc` ... `rdtscp; lfence` around each operation. On this CPU the TSC advances in steps of about 10 ns, so percentiles are quantized to 10 ns, and an empty timed region measures 40 ns. That 40 ns is **included** in the latency numbers rather than subtracted, so read the small values as upper bounds. The Google Benchmark numbers further down don't have that problem because they time millions of iterations at once.
+
+### Per-operation latency
+
+`bench/latency.cpp`: 5M operations (first 10% are warm-up), a book that settles at about 20k resting orders over about 50 levels a side. 60% passive adds placed a few ticks behind the touch, 30% cancels of a random live order, 10% marketable IOC orders that usually take 1 to 3 resting orders. The same op stream runs against each storage. Nanoseconds, timer overhead included:
+
+| storage | op | p50 | p90 | p99 | p99.9 |
+|---|---|---:|---:|---:|---:|
+| map | add | 90 | 130 | 220 | 590 |
+| map | cancel | 110 | 160 | 250 | 670 |
+| map | match | 120 | 220 | 380 | 820 |
+| vector | add | 70 | 120 | 180 | 380 |
+| vector | cancel | 100 | 150 | 220 | 440 |
+| vector | match | 120 | 200 | 310 | 640 |
+| tick | add | 60 | 70 | 100 | 230 |
+| tick | cancel | 70 | 100 | 130 | 250 |
+| tick | match | 120 | 210 | 330 | 650 |
+
+### Where the storages differ
+
+`bench/bench_book.cpp`, Google Benchmark, median of 3 repetitions, time per iteration:
+
+| benchmark | what it does | map | vector | tick |
+|---|---|---:|---:|---:|
+| AddCancel/8 | add then cancel, prices spread over 8 levels | 78 ns | 75 ns | 53 ns |
+| AddCancel/1024 | same, spread over 1024 levels | 257 ns | 271 ns | 51 ns |
+| MatchOne/1 | take the only order at the touch, re-add it | 86 ns | 44 ns | 58 ns |
+| MatchOne/100 | take 1 of 100 orders at the touch, re-add it | 29 ns | 44 ns | 49 ns |
+| Sweep/50 | market order through 50 levels, rebuild them | 5966 ns | 2915 ns | 2040 ns |
+| DeepInsertCancel/16 | create and remove a level at a random depth, 16 levels | 126 ns | 112 ns | 47 ns |
+| DeepInsertCancel/4096 | same with 4096 levels | 498 ns | 3375 ns | 48 ns |
+
+What I take from it:
+
+- **The tick array is flat.** Lookup is an index computation, so add and cancel cost the same whether the book has 8 levels or 4096. Finding the next level when the best one empties is a bitmap scan, 64 ticks per instruction. The cost is memory (32 bytes per tick per side, used or not) and a hard price band, which is fine for an exchange engine that enforces price limits anyway, but not for a feed handler that doesn't know a symbol's range up front.
+- **The sorted vector wins at the top of the book.** Levels are contiguous and the best one is `back()`, so taking out the touch is a `pop_back` and a sweep walks memory linearly; it is the fastest for creating and destroying the best level (MatchOne/1) and 2x faster than the map on a 50-level sweep. It falls apart for inserts deep in a big book (3.4 us at 4096 levels, from shifting the elements above), which is why it scans a few levels from the top before falling back to binary search.
+- **`std::map` is never the best**, but it is never pathological either, and it makes no assumptions about prices. Its weak spot is level creation and destruction: every new level is a node allocation (MatchOne/1 vs MatchOne/100 is that allocation). It stays the default because replaying a feed needs a storage that works for any symbol without configuration.
+- **Matching itself costs about the same everywhere** (the "match" rows in the latency table): once the best level is found, walking its FIFO is the same intrusive list in all three.
+
+### SPSC queue
+
+`bench/spsc_throughput.cpp`, 100M 8-byte messages through a 4096-slot queue, producer and consumer pinned to different cores, median of 5 runs:
+
+| variant | throughput |
+|---|---:|
+| padded (head and tail on separate cache lines) | 38.0 M msg/s |
+| unpadded (both counters on one line) | 29.1 M msg/s |
+
+## Limitations
+
+Things a production engine would have that this one doesn't:
+
+- **One thread, one instrument per book.** There is no routing layer across symbols and no threading model beyond the queue. The intended shape is one book per core, fed through an SPSC queue.
+- **No durable sequencing.** `MonotonicSequencer` is an in-memory counter. A real gateway would journal every sequenced request before acting on it, which with a deterministic engine is enough for replay and failover.
+- **No self-trade prevention**, no iceberg, pegged or stop orders, no auction or cross logic.
+- **The gateway only exposes submit and cancel.** `modify` exists on the book but would need to go through risk as well before it can be exposed safely.
+- **Aggressor orders have no id in trade reports.** Handles exist only for resting orders, so the aggressor side of a `Trade` carries an empty handle. A gateway would tag fills with the request's sequence number.
+- **No network layer.** Everything is in-process calls; there is no FIX or binary order-entry protocol in front.

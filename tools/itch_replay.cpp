@@ -3,6 +3,7 @@
 //
 //   itch_replay <file> [--levels map|vector] [--symbol AAPL] [--dump N]
 //               [--until HH:MM:SS] [--no-timing] [--cpu N]
+//               [--threaded [--producer-cpu N]]
 //
 // --until stops at the first message stamped at or after that time (ITCH
 // timestamps are nanoseconds since midnight, US Eastern), which is how to
@@ -13,12 +14,18 @@
 // "apply latency" is the time to hand one decoded message to FeedBooks:
 // the order-ref hash lookup plus the book operation. decoding and file I/O
 // are outside the timed region; they are in the throughput number.
+//
+// --threaded splits the work the way a feed handler would: one thread reads
+// and decodes the file and pushes decoded messages through an SpscQueue, the
+// other pops them and applies them to the books. per-message timing is off
+// in this mode; it reports throughput only.
 
 #include "latency.hpp"
 
 #include "lob/itch.hpp"
 #include "lob/itch_books.hpp"
 #include "lob/itch_format.hpp"
+#include "lob/spsc_queue.hpp"
 
 #include <array>
 #include <chrono>
@@ -29,6 +36,8 @@
 #include <print>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <variant>
 #include <vector>
 
 using namespace lob;
@@ -46,6 +55,8 @@ struct Options
     bool             timing = true;
     int              cpu    = -1;
     std::uint64_t    until  = ~std::uint64_t{ 0 }; // ns since midnight
+    bool             threaded     = false;
+    int              producer_cpu = -1;
 };
 
 std::uint64_t parse_time(std::string_view t)
@@ -144,35 +155,111 @@ std::uint64_t read_file(const char* path, Handler& h, ParseStats& total)
     return bytes;
 }
 
+// what crosses the queue in --threaded mode. monostate marks end of stream.
+using QueuedMessage = std::variant<std::monostate, StockDirectory, AddOrder, AddOrderMpid, OrderExecuted,
+                                   OrderExecutedWithPrice, OrderCancel, OrderDelete, OrderReplace>;
+using MessageQueue  = SpscQueue<QueuedMessage, 1 << 16>;
+
+struct Pusher
+{
+    MessageQueue& q;
+    std::uint64_t until;
+    bool          stopped = false;
+    std::uint64_t last_ns = 0;
+
+    [[nodiscard]] bool done() const noexcept { return stopped; }
+
+    template <typename M>
+        requires std::is_constructible_v<QueuedMessage, const M&>
+    void operator()(const M& m)
+    {
+        if (stopped || m.header.timestamp.ns >= until)
+        {
+            stopped = true;
+            return;
+        }
+        last_ns = m.header.timestamp.ns;
+        while (!q.try_push(QueuedMessage{ m })) {}
+    }
+};
+
+struct RunResult
+{
+    ParseStats    total;
+    std::uint64_t bytes   = 0;
+    double        secs    = 0;
+    bool          stopped = false;
+    std::uint64_t last_ns = 0;
+};
+
+template <typename Book>
+RunResult run_threaded(const Options& opt, FeedBooks<Book>& feed)
+{
+    auto      q = std::make_unique<MessageQueue>();
+    RunResult r;
+    Pusher    push{ *q, opt.until };
+
+    const auto  t0 = std::chrono::steady_clock::now();
+    std::thread producer([&] {
+        if (opt.producer_cpu >= 0) pin_to_cpu(opt.producer_cpu);
+        r.bytes = read_file(opt.path, push, r.total);
+        while (!q->try_push(QueuedMessage{})) {}
+    });
+
+    bool end = false;
+    while (!end)
+        q->consume_all([&](const QueuedMessage& m) {
+            std::visit([&](const auto& msg) {
+                if constexpr (std::is_same_v<std::remove_cvref_t<decltype(msg)>, std::monostate>) end = true;
+                else feed(msg);
+            }, m);
+        });
+    producer.join();
+    r.secs    = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    r.stopped = push.stopped;
+    r.last_ns = push.last_ns;
+    return r;
+}
+
 template <typename Book>
 int run(const Options& opt)
 {
-    const double tpn = opt.timing ? calibrate_ticks_per_ns() : 1.0;
+    const bool   timing = opt.timing && !opt.threaded;
+    const double tpn    = timing ? calibrate_ticks_per_ns() : 1.0;
 
     FeedBooks<Book> feed;
     Histogram       h_add, h_exec, h_cancel, h_delete, h_replace;
-    TimedFeed<Book> timed{ feed, opt.timing, opt.until };
+    TimedFeed<Book> timed{ feed, timing, opt.until };
     timed.hist['A'] = timed.hist['F'] = &h_add;
     timed.hist['E'] = timed.hist['C'] = &h_exec;
     timed.hist['X'] = &h_cancel;
     timed.hist['D'] = &h_delete;
     timed.hist['U'] = &h_replace;
 
-    ParseStats total;
-    const auto t0    = std::chrono::steady_clock::now();
-    const auto bytes = read_file(opt.path, timed, total);
-    const auto secs  = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-    std::println("file        {} ({:.2f} GB)", opt.path, static_cast<double>(bytes) / 1e9);
-    std::println("levels      {}", opt.levels);
-    std::println("messages    {} read, {} applied to books, {} malformed", total.messages, total.decoded, total.malformed);
-    if (timed.stopped)
+    RunResult r;
+    if (opt.threaded)
+        r = run_threaded(opt, feed);
+    else
     {
-        const auto s = timed.last_ns / 1'000'000'000;
+        const auto t0 = std::chrono::steady_clock::now();
+        r.bytes       = read_file(opt.path, timed, r.total);
+        r.secs        = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        r.stopped     = timed.stopped;
+        r.last_ns     = timed.last_ns;
+    }
+    const ParseStats& total = r.total;
+    const double      secs  = r.secs;
+
+    std::println("file        {} ({:.2f} GB)", opt.path, static_cast<double>(r.bytes) / 1e9);
+    std::println("levels      {}{}", opt.levels, opt.threaded ? ", threaded (decode thread -> SpscQueue -> book thread)" : "");
+    std::println("messages    {} read, {} applied to books, {} malformed", total.messages, total.decoded, total.malformed);
+    if (r.stopped)
+    {
+        const auto s = r.last_ns / 1'000'000'000;
         std::println("stopped     at {:02}:{:02}:{:02} (--until)", s / 3600, s / 60 % 60, s % 60);
     }
     std::println("wall time   {:.2f} s, {:.1f} M msg/s{}", secs, static_cast<double>(total.messages) / secs / 1e6,
-                 opt.timing ? " (with per-message timing on)" : "");
+                 timing ? " (with per-message timing on)" : "");
 
     const FeedStats& st = feed.stats();
     std::println("order flow  adds {}, executions {}, cancels {}, deletes {}, replaces {}", st.adds, st.executions,
@@ -191,7 +278,7 @@ int run(const Options& opt)
     std::println("books       {} symbols, {} failed validate(), {} crossed at end, deepest side {} levels\n", books,
                  invalid, crossed, max_levels);
 
-    if (opt.timing)
+    if (timing)
     {
         std::println("apply latency, ns (timer overhead {:.1f} ns included)", static_cast<double>(timer_overhead_ticks()) / tpn);
         std::println("  {:<8} {:>11} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7} {:>9}", "message", "count", "mean", "p50", "p90",
@@ -256,12 +343,14 @@ int main(int argc, char** argv)
         else if (a == "--no-timing") opt.timing = false;
         else if (a == "--until") opt.until = parse_time(next());
         else if (a == "--cpu") opt.cpu = std::atoi(next());
+        else if (a == "--threaded") opt.threaded = true;
+        else if (a == "--producer-cpu") opt.producer_cpu = std::atoi(next());
         else if (!opt.path) opt.path = argv[i];
         else { std::println(stderr, "unexpected argument {}", a); return 2; }
     }
     if (!opt.path)
     {
-        std::println(stderr, "usage: {} <itch-file> [--levels map|vector] [--symbol SYM] [--dump N] [--until HH:MM:SS] [--no-timing] [--cpu N]",
+        std::println(stderr, "usage: {} <itch-file> [--levels map|vector] [--symbol SYM] [--dump N] [--until HH:MM:SS] [--no-timing] [--cpu N] [--threaded [--producer-cpu N]]",
                      argv[0]);
         return 2;
     }

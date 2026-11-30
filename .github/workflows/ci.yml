@@ -17,7 +17,7 @@ jobs:
       matrix:
         preset: [gcc-asan, gcc-release, gcc-tsan]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: tools
         run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
       - name: configure
@@ -41,7 +41,7 @@ jobs:
       matrix:
         preset: [clang-asan, clang-release]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: tools
         run: |
           wget -q https://apt.llvm.org/llvm.sh

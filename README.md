@@ -1,5 +1,7 @@
 # lob
 
+[![ci](https://github.com/simichanga/orderbook-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/simichanga/orderbook-cpp/actions/workflows/ci.yml)
+
 A limit order book in C++26: a price-time priority matching engine, a pre-trade gateway in front of it, an ITCH 5.0 decoder that rebuilds per-symbol books from Nasdaq's market data feed, and an SPSC ring buffer for moving messages between threads. Header-only, no dependencies outside the standard library (tests and benchmarks pull in GoogleTest and Google Benchmark).
 
 I wrote it to learn how exchange matching engines are put together and to have something concrete to measure, so the repo has as much benchmark and test code as engine code.

@@ -111,6 +111,35 @@ void producer_consumer()
 TEST(SpscQueue, TwoThreadsPadded) { producer_consumer<true>(); }
 TEST(SpscQueue, TwoThreadsUnpadded) { producer_consumer<false>(); }
 
+TEST(SpscQueue, ConsumeAllTakesWhatIsThere)
+{
+    SpscQueue<int, 8> q;
+    EXPECT_EQ(q.consume_all([](int) {}), 0u);
+    for (int i = 0; i < 5; ++i) ASSERT_TRUE(q.try_push(i));
+    int expected = 0;
+    EXPECT_EQ(q.consume_all([&](int v) { EXPECT_EQ(v, expected++); }), 5u);
+    EXPECT_FALSE(q.try_pop());
+    for (int i = 0; i < 8; ++i) ASSERT_TRUE(q.try_push(i)); // all slots free again
+}
+
+TEST(SpscQueue, TwoThreadsConsumeAll)
+{
+    constexpr std::uint64_t N = 2'000'000;
+    auto q = std::make_unique<SpscQueue<std::uint64_t, 1024>>();
+    std::thread producer([&] {
+        for (std::uint64_t i = 1; i <= N; ++i)
+            while (!q->try_push(i)) std::this_thread::yield();
+    });
+    std::uint64_t expected = 1;
+    while (expected <= N)
+        q->consume_all([&](std::uint64_t v) {
+            EXPECT_EQ(v, expected);
+            ++expected;
+        });
+    producer.join();
+    EXPECT_EQ(expected, N + 1);
+}
+
 TEST(SpscQueue, TwoThreadsNonTrivialType)
 {
     constexpr int N = 200'000;

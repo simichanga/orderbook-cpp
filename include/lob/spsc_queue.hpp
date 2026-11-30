@@ -121,6 +121,29 @@ public:
         return out;
     }
 
+    // calls f on every element available, oldest first, and frees them all
+    // with a single head store at the end: one release store per batch
+    // instead of one per element, so the producer sees the head cache line
+    // change far less often. returns how many it took.
+    // f must not throw.
+    template <typename F>
+    std::size_t consume_all(F&& f)
+    {
+        const std::size_t head = head_.load(std::memory_order_relaxed);
+        // like front(): only go to the producer's cache line when our copy
+        // of tail says there is nothing left
+        if (head == tail_cache_) tail_cache_ = tail_.load(std::memory_order_acquire);
+        const std::size_t n = tail_cache_ - head;
+        for (std::size_t i = head; i != tail_cache_; ++i)
+        {
+            T* p = slot(i);
+            f(*p);
+            std::destroy_at(p);
+        }
+        if (n) head_.store(tail_cache_, std::memory_order_release);
+        return n;
+    }
+
     // ---- either side ------------------------------------------------------
 
     // a snapshot; may be stale by the time the caller looks at it

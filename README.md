@@ -36,7 +36,7 @@ docker run --rm -v "$PWD:/src" -w /src lob-gcc16 \
 
 ## Design notes
 
-**Handles, not ids.** `submit()` returns an `OrderHandle{index, generation}` for an order that rests. The index is the order's slot in a contiguous pool (`order_pool.hpp`); the generation is bumped every time that slot is freed. So cancel is: compare the handle's generation with the slot's, then unlink. No hash map, no lookup, and a stale handle (order already filled or cancelled, slot since reused) can't touch the wrong order.
+**Handles, not ids.** `submit()` returns an `OrderHandle{index, generation}` for an order that rests. The index is the order's slot in a contiguous pool (`order_pool.hpp`); the generation is bumped every time that slot is freed. So finding the order on cancel is a single compare of the handle's generation with the slot's, with no hash map, and a stale handle (order already filled or cancelled, slot since reused) can't touch the wrong order. Unlinking it from its queue is O(1) too. The one step that depends on the level storage is finding the order's price level to update its total: O(1) in the tick array, O(log L) in the map, a short scan from the top or a binary search in the vector.
 
 **Intrusive FIFO per level.** Each price level is the head and tail of a doubly linked list threaded through the pool slots (`Order::prev/next`), so adding to the back, removing from the middle on cancel, and popping the front on a fill are all O(1) with no allocation. The pool's free list reuses the same `next` field.
 
@@ -137,14 +137,20 @@ Time to apply one decoded message (hash lookup plus book update), vector levels,
 
 These are two to three times the synthetic numbers above. My explanation, which I have not confirmed with hardware counters (the VM doesn't expose them): the synthetic benchmark is one hot book, while here consecutive messages hit different symbols among 7,497 books, so each message pays for a few cache misses (hash slot, order slot, price level) that the synthetic run never sees.
 
+With `--threaded` the replay runs the way a feed handler would: one thread reads and decodes the file and pushes the decoded messages through an `SpscQueue`, a second thread pops them and applies them to the books, draining whatever is queued with `consume_all()` so it publishes its position once per batch rather than once per message. Interleaved runs, vector levels, three each: 4.8 M msg/s median single-threaded, 5.3 M msg/s with two threads. The gain is small because decoding is cheap next to applying, so the book thread is the bottleneck either way; what the split buys is that a slow book no longer delays reading from the network, which in a live system is the point.
+
 ### SPSC queue
 
-`bench/spsc_throughput.cpp`, 100M 8-byte messages through a 4096-slot queue, producer and consumer pinned to different cores, median of 5 runs:
+`bench/spsc_throughput.cpp`: 100M 8-byte messages through a 4096-slot queue, producer and consumer pinned to two different physical cores. I ran this one natively on Windows (clang 22), because inside the VM the two "pinned" vCPUs can still be moved between physical cores, and the results swung by 2x from one run to the next. Median of 5 runs, three separate invocations:
 
-| variant | throughput |
-|---|---:|
-| padded (head and tail on separate cache lines) | 38.0 M msg/s |
-| unpadded (both counters on one line) | 29.1 M msg/s |
+| consumer | counters | run 1 | run 2 | run 3 |
+|---|---|---:|---:|---:|
+| `front()` + `pop()` per element | padded to separate cache lines | 30.0 | 31.0 | 29.6 M msg/s |
+| `front()` + `pop()` per element | unpadded, on one line | 28.7 | 31.4 | 30.6 M msg/s |
+| `consume_all()` | padded | 14.1 | 13.9 | 14.1 M msg/s |
+| `consume_all()` | unpadded | 27.5 | 27.5 | 28.7 M msg/s |
+
+Two results I did not expect. Padding the counters makes no difference here that stands out from run-to-run noise; my guess is that the cached copies already keep each side off the other's line most of the time, so there is little false sharing left to remove. And batched draining, which helps in the replay where the consumer is the slow side, halves throughput in this benchmark where the consumer is faster than the producer, but only with padded counters. I don't have a good explanation for that last one yet; it is the next thing I want to look at with hardware counters on a bare-metal Linux box.
 
 ## Limitations
 

@@ -174,6 +174,18 @@ inline bool lob::bench::pin_to_cpu(int cpu) noexcept
     CPU_SET(static_cast<std::size_t>(cpu), &set);
     return pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
 }
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX // windows.h otherwise defines min and max as macros
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+inline bool lob::bench::pin_to_cpu(int cpu) noexcept
+{
+    return SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{ 1 } << cpu) != 0;
+}
 #else
 inline bool lob::bench::pin_to_cpu(int) noexcept { return false; }
 #endif

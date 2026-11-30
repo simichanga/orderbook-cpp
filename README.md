@@ -137,6 +137,14 @@ Time to apply one decoded message (hash lookup plus book update), vector levels,
 
 These are two to three times the synthetic numbers above. My explanation, which I have not confirmed with hardware counters (the VM doesn't expose them): the synthetic benchmark is one hot book, while here consecutive messages hit different symbols among 7,497 books, so each message pays for a few cache misses (hash slot, order slot, price level) that the synthetic run never sees.
 
+**The main Nasdaq feed.** The same replay on the full Nasdaq day of 30 January 2019 (`Nasdaq ITCH/01302019.NASDAQ_ITCH50.gz`, 4.76 GB compressed, 11.25 GB raw), vector levels:
+
+- 368,366,634 messages, 0 malformed, 0 unknown order references, all 8,695 books valid and empty at the close.
+- At noon, 1.64M orders are resting, the deepest side has 2,795 price levels, and no book is crossed. AAPL sits at 162.30 / 162.31.
+- 2.4 M msg/s single-threaded (median of 3 runs, 153 to 156 s for the file), about half the BX rate. Per message, p50/p99 is 310/860 ns for an add and 410/1,170 ns for a delete.
+
+The slowdown against BX fits the cache explanation above: the live working set is about 37x larger (1.64M resting orders at noon vs 44k), and books this deep are where the sorted vector's insert cost starts to show. I haven't run the map storage over this file.
+
 With `--threaded` the replay runs the way a feed handler would: one thread reads and decodes the file and pushes the decoded messages through an `SpscQueue`, a second thread pops them and applies them to the books, draining whatever is queued with `consume_all()` so it publishes its position once per batch rather than once per message. Interleaved runs, vector levels, three each: 4.8 M msg/s median single-threaded, 5.3 M msg/s with two threads. (These were measured in a later session than the table above, where single-threaded landed at 5.0; run-to-run spread on this machine is around 5 to 10%, so compare numbers within one table, not across them.) The gain is small because decoding is cheap next to applying, so the book thread is the bottleneck either way; what the split buys is that a slow book no longer delays reading from the network, which in a live system is the point.
 
 ### SPSC queue

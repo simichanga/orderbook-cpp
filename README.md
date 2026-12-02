@@ -151,16 +151,21 @@ With `--threaded` the replay runs the way a feed handler would: one thread reads
 
 ### SPSC queue
 
-`bench/spsc_throughput.cpp`: 100M 8-byte messages through a 4096-slot queue, producer and consumer pinned to two different physical cores. I ran this one natively on Windows (clang 22), because inside the VM the two "pinned" vCPUs can still be moved between physical cores, and the results swung by 2x from one run to the next. Median of 5 runs, three separate invocations:
+`bench/spsc_throughput.cpp`: 100M 8-byte messages through a 4096-slot queue, producer and consumer pinned to two different physical cores. I ran this one natively on Windows (clang 22), because inside the VM the two "pinned" vCPUs can still be moved between physical cores, and the results swung by 2x from one run to the next. Median of 5 runs, three separate invocations, in M msg/s. "Spin" means the consumer polls an empty queue flat out; "backoff" means it executes 16 PAUSE instructions after each empty poll.
 
-| consumer | counters | run 1 | run 2 | run 3 |
-|---|---|---:|---:|---:|
-| `front()` + `pop()` per element | padded to separate cache lines | 30.0 | 31.0 | 29.6 M msg/s |
-| `front()` + `pop()` per element | unpadded, on one line | 28.7 | 31.4 | 30.6 M msg/s |
-| `consume_all()` | padded | 14.1 | 13.9 | 14.1 M msg/s |
-| `consume_all()` | unpadded | 27.5 | 27.5 | 28.7 M msg/s |
+| consumer | counters | spin, run 1 | run 2 | run 3 | backoff, run 1 | run 2 | run 3 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `front()` + `pop()` | padded | 27.7 | 28.7 | 29.7 | 59.7 | 51.6 | 87.6 |
+| `front()` + `pop()` | unpadded | 30.0 | 31.1 | 25.7 | 30.5 | 32.8 | 30.8 |
+| `consume_all()` | padded | 12.0 | 11.1 | 12.4 | 161.8 | 54.9 | 115.2 |
+| `consume_all()` | unpadded | 35.3 | 28.4 | 26.8 | 132.8 | 89.4 | 89.1 |
 
-Two results I did not expect. Padding the counters makes no difference here that stands out from run-to-run noise; my guess is that the cached copies already keep each side off the other's line most of the time, so there is little false sharing left to remove. And batched draining, which helps in the replay where the consumer is the slow side, halves throughput in this benchmark where the consumer is faster than the producer, but only with padded counters. I don't have a good explanation for that last one yet; it is the next thing I want to look at with hardware counters on a bare-metal Linux box.
+What this shows, and what it doesn't:
+
+- **A spinning consumer is the bottleneck, not the queue.** With the consumer faster than the producer, it sits on an empty queue re-reading the producer's `tail_` line, and every store the producer makes has to win that line back first. Counting calls in an instrumented copy: padded `consume_all` made about 5 empty polls per message and drained 1.6 messages per call, which is about 70 ns per message, the 12 M msg/s above. This is also why batching looked like it halved throughput, but only with padded counters: padding makes each poll cheap, so the consumer polls faster and hurts the producer more, while the unpadded layout slows the polls down by accident and ends up with batches of 5 to 8.
+- **With a brief backoff the queue is several times faster** (up to 160 M msg/s for `consume_all`), because the consumer lets messages pile up and takes them in batches of 25 to 40. Padded `consume_all` goes from the slowest row to the fastest.
+- **The backoff rows are noisy.** Individual runs ranged from about 20 to 170 M msg/s, and the three invocations of the same row differ by up to 3x, so read them as "several times faster than spinning", not as a precise figure. I did not find out why the spread is so much wider than in the spin rows.
+- **Padding only clearly pays off with the backoff**, and only for `front()` + `pop()` (30 vs 52 to 88 M msg/s); in the other rows the padded and unpadded ranges overlap. When I swept the backoff in a scratch copy (1, 4, 16 pauses) the padded `consume_all` result went 15, 22, 147 M msg/s, so the number of pauses matters a lot too. I haven't tuned it further.
 
 ## Limitations
 

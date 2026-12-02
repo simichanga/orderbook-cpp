@@ -159,6 +159,16 @@ inline std::uint64_t timer_overhead_ticks()
     return h.percentile(0.5);
 }
 
+// hint to the core that this thread is spinning (PAUSE on x86, YIELD on ARM)
+inline void cpu_relax() noexcept
+{
+#if defined(LOB_HAVE_RDTSC)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
 // pins the calling thread to one CPU. best effort; returns false if it can't.
 bool pin_to_cpu(int cpu) noexcept;
 

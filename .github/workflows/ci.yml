@@ -30,6 +30,24 @@ jobs:
         if: matrix.preset == 'gcc-release'
         run: ./build/gcc-release/lob_demo
 
+  # the same image on an ARM64 runner. release builds the benchmarks and
+  # itch_replay too, which is where the x86-only code (rdtsc, pause) lives
+  gcc-arm64:
+    name: gcc 16 / arm64 / gcc-release
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: gcc:16
+    steps:
+      - uses: actions/checkout@v5
+      - name: tools
+        run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
+      - name: configure
+        run: cmake --preset gcc-release
+      - name: build
+        run: cmake --build --preset gcc-release
+      - name: test
+        run: ctest --preset gcc-release
+
   clang:
     name: clang 22 / ${{ matrix.preset }}
     runs-on: ubuntu-24.04

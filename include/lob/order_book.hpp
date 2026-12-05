@@ -44,12 +44,14 @@ public:
     template <TradeSink Sink = NullSink>
     SubmitResult submit(const OrderRequest& req, Sink&& sink = {})
     {
+        assert_not_in_sink();
         return dispatch(req.side, [&]<Side S>() { return submit_side<S>(req, sink); });
     }
 
     // removes a resting order. false if the handle is stale.
     bool cancel(OrderHandle h)
     {
+        assert_not_in_sink();
         if (!pool_.is_live(h)) return false;
         const Index idx{ h.index };
         dispatch(pool_[idx].side, [&]<Side S>() { remove<S>(idx); });
@@ -62,6 +64,7 @@ public:
     // returns what is left (0 if the order is gone), nullopt for a stale handle.
     std::optional<Quantity> reduce(OrderHandle h, Quantity by)
     {
+        assert_not_in_sink();
         if (!pool_.is_live(h)) return std::nullopt;
         const Index idx{ h.index };
         return dispatch(pool_[idx].side, [&]<Side S>() { return reduce_side<S>(idx, by); });
@@ -75,6 +78,7 @@ public:
     template <TradeSink Sink = NullSink>
     SubmitResult modify(OrderHandle h, Price new_price, Quantity new_quantity, Sink&& sink = {})
     {
+        assert_not_in_sink();
         if (!pool_.is_live(h)) return { SubmitStatus::RejectedUnknownOrder };
         if (new_quantity == 0) return { SubmitStatus::RejectedZeroQty };
 
@@ -96,6 +100,7 @@ public:
     // an add. regular order entry goes through submit().
     std::optional<OrderHandle> add_resting(Side side, Price price, Quantity quantity)
     {
+        assert_not_in_sink();
         if (quantity == 0 || !accepts(side, price)) return std::nullopt;
         return dispatch(side, [&]<Side S>() { return rest<S>(price, quantity, quantity); });
     }
@@ -104,6 +109,7 @@ public:
 
     [[nodiscard]] std::optional<OrderView> find(OrderHandle h) const noexcept
     {
+        assert_not_in_sink();
         if (!pool_.is_live(h)) return std::nullopt;
         const Order& o = pool_[Index{ h.index }];
         return OrderView{ o.side, o.price, o.quantity, o.remaining };
@@ -117,6 +123,7 @@ public:
     template <Side S, typename F>
     void for_each_level(F&& f) const
     {
+        assert_not_in_sink();
         levels<S>().for_each([&](const PriceLevel& l) {
             const LevelView v = view(l);
             if constexpr (std::is_same_v<std::invoke_result_t<F&, const LevelView&>, bool>)
@@ -127,12 +134,21 @@ public:
     }
 
     template <Side S>
-    [[nodiscard]] std::size_t level_count() const noexcept { return levels<S>().size(); }
+    [[nodiscard]] std::size_t level_count() const noexcept
+    {
+        assert_not_in_sink();
+        return levels<S>().size();
+    }
 
-    [[nodiscard]] std::size_t order_count() const noexcept { return pool_.live_count(); }
+    [[nodiscard]] std::size_t order_count() const noexcept
+    {
+        assert_not_in_sink();
+        return pool_.live_count();
+    }
 
     [[nodiscard]] bool accepts(Side side, Price p) const noexcept
     {
+        assert_not_in_sink();
         return dispatch(side, [&]<Side S>() { return levels<S>().accepts(p); });
     }
 
@@ -143,6 +159,7 @@ public:
     // debugging, not the hot path.
     [[nodiscard]] bool validate() const
     {
+        assert_not_in_sink();
         std::size_t seen = 0;
         return validate_side<Side::Buy>(seen) && validate_side<Side::Sell>(seen) &&
                seen == pool_.live_count() && seen == pool_.count_occupied();
@@ -152,6 +169,34 @@ private:
     Levels<Side::Buy>  bids_;
     Levels<Side::Sell> asks_;
     OrderPool          pool_;
+
+    // true while a trade sink runs. the book is mid-match then (a level is
+    // erased only after its last fill), so a sink must not call back into it,
+    // and every public member asserts that in debug builds. the member is
+    // there in release builds too, so the layout does not depend on NDEBUG.
+    [[maybe_unused]] bool in_sink_{ false };
+
+    void assert_not_in_sink() const noexcept
+    {
+        assert(!in_sink_ && "a trade sink called back into the book that is running it");
+    }
+
+    template <typename Sink>
+    void call_sink(Sink& sink, const Trade& t)
+    {
+#ifndef NDEBUG
+        // cleared on the way out even if the sink throws
+        struct Scope
+        {
+            bool& flag;
+            explicit Scope(bool& f) noexcept : flag{ f } { flag = true; }
+            ~Scope() { flag = false; }
+            Scope(const Scope&)            = delete;
+            Scope& operator=(const Scope&) = delete;
+        } scope{ in_sink_ };
+#endif
+        sink(t);
+    }
 
     // the one place a runtime Side becomes a compile-time one
     template <typename F>
@@ -176,6 +221,7 @@ private:
     template <Side S>
     std::optional<LevelView> top() const noexcept
     {
+        assert_not_in_sink();
         const PriceLevel* l = levels<S>().best();
         return l ? std::optional{ view(*l) } : std::nullopt;
     }
@@ -245,7 +291,7 @@ private:
                     unlink(*level, idx);
                     pool_.free(idx);
                 }
-                sink(t);
+                call_sink(sink, t);
             }
 
             if (level->head == NIL)

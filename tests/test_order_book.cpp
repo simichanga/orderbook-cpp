@@ -455,3 +455,18 @@ TEST(TickOrderBook, InvalidBandThrows)
 {
     EXPECT_THROW((TickOrderBook{ BookConfig{ .min_price = 10, .max_price = 5 } }), std::invalid_argument);
 }
+
+// a sink runs mid-match: on the fill that empties a level, that level is
+// still there with nothing in it. so the book refuses calls from inside a
+// sink; the check is an assert, so it only exists in debug builds
+TEST(OrderBookDeathTest, SinkMayNotCallBackIntoTheBook)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the re-entrancy check is an assert";
+#else
+    OrderBook book;
+    book.submit(limit(Side::Sell, 100, 5));
+    EXPECT_DEATH(book.submit(limit(Side::Buy, 100, 5), [&](const Trade&) { (void)book.best_ask(); }),
+                 "called back into the book");
+#endif
+}

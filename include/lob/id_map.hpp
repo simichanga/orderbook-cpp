@@ -10,11 +10,12 @@
 // backward shifting, so there are no tombstones and probe chains stay short
 // however long it runs.
 //
-// key 0 marks an empty slot and cannot be stored. V must be trivially
-// copyable. load factor is kept at or below 1/2.
+// key 0 marks an empty slot and cannot be stored: find(0) and erase(0) miss
+// and insert_or_assign(0, v) is refused, in every build mode, so a zero id
+// from a feed can't alias an empty slot. V must be trivially copyable. load
+// factor is kept at or below 1/2.
 
 #include <bit>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -37,7 +38,7 @@ public:
 
     [[nodiscard]] V* find(Key k) noexcept
     {
-        assert(k != 0);
+        if (k == 0) [[unlikely]] return nullptr;
         for (std::size_t i = home(k);; i = (i + 1) & mask_)
         {
             if (slots_[i].key == k) return &slots_[i].value;
@@ -45,10 +46,11 @@ public:
         }
     }
 
-    // inserts or overwrites; returns true if the key was new
+    // inserts or overwrites; returns true if the key was new. key 0 is
+    // refused (returns false, nothing stored)
     bool insert_or_assign(Key k, const V& v)
     {
-        assert(k != 0);
+        if (k == 0) [[unlikely]] return false;
         if ((size_ + 1) * 2 > slots_.size()) rehash(slots_.size() * 2);
         for (std::size_t i = home(k);; i = (i + 1) & mask_)
         {
@@ -68,7 +70,7 @@ public:
 
     bool erase(Key k) noexcept
     {
-        assert(k != 0);
+        if (k == 0) [[unlikely]] return false;
         std::size_t i = home(k);
         while (slots_[i].key != k)
         {

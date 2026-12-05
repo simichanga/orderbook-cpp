@@ -162,7 +162,7 @@ inline std::uint64_t timer_overhead_ticks()
 // hint to the core that this thread is spinning (PAUSE on x86, YIELD on ARM)
 inline void cpu_relax() noexcept
 {
-#if defined(LOB_HAVE_RDTSC)
+#if LOB_HAVE_RDTSC
     _mm_pause();
 #elif defined(__aarch64__)
     asm volatile("yield");

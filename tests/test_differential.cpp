@@ -3,6 +3,12 @@
 // the same random stream of submits, cancels, reduces and modifies, and
 // require identical results and fills at every step. the random prices sit in
 // a narrow band so most orders cross something.
+//
+// a few percent of the steps use a guessed handle instead of one the book
+// issued, because handles come off the wire (OrderHandle::from_bits) and a
+// client can send any 64 bits. the pool used to accept {index, gen + 1} for a
+// freed slot and then double-free it; against that pool this test fails on
+// its second seed, when find() returns a view of the freed slot.
 
 #include "book_types.hpp"
 
@@ -235,7 +241,11 @@ private:
     {
         const int roll = issued_.empty() ? 0 : uniform(0, 99);
 
-        if (roll < 50)
+        if (roll >= 46 && roll < 50)
+        {
+            guessed_handle();
+        }
+        else if (roll < 50)
         {
             OrderRequest req{ .side = side(), .price = price(), .quantity = qty() };
             const int    kind = uniform(0, 99);
@@ -271,6 +281,33 @@ private:
                 register_new(*got.resting_handle);
             check(got, log, want, new_id);
         }
+    }
+
+    // a real handle's slot with its generation nudged by -2..+2. a guess that
+    // equals a handle the book gave us (current or long dead) is a legal
+    // request and goes to both books; any other guess names no order, so the
+    // book must refuse it and change nothing.
+    void guessed_handle()
+    {
+        const OrderHandle real = handle_of_.at(any_issued());
+        const OrderHandle guess{ real.index, real.generation + static_cast<Generation>(uniform(-2, 2)) };
+        const bool        cancel = uniform(0, 1) == 0;
+
+        if (const auto it = id_of_.find(guess.bits()); it != id_of_.end())
+        {
+            if (cancel)
+                ASSERT_EQ(book_.cancel(guess), ref_.cancel(it->second));
+            else
+                ASSERT_EQ(book_.reduce(guess, 1), ref_.reduce(it->second, 1));
+            return;
+        }
+
+        ASSERT_FALSE(book_.find(guess));
+        if (cancel)
+            ASSERT_FALSE(book_.cancel(guess));
+        else
+            ASSERT_FALSE(book_.reduce(guess, 1));
+        ASSERT_EQ(book_.modify(guess, price(), qty()).status, SubmitStatus::RejectedUnknownOrder);
     }
 
     void compare_submit(const OrderRequest& req)

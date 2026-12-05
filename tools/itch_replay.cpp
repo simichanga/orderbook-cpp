@@ -264,8 +264,8 @@ int run(const Options& opt)
     const FeedStats& st = feed.stats();
     std::println("order flow  adds {}, executions {}, cancels {}, deletes {}, replaces {}", st.adds, st.executions,
                  st.cancels, st.deletes, st.replaces);
-    std::println("            unknown refs {}, rejected adds {}, orders resting at end {}", st.unknown_refs,
-                 st.rejected, feed.live_orders());
+    std::println("            unknown refs {}, rejected adds {}, zero refs {}, duplicate refs {}, orders resting at end {}",
+                 st.unknown_refs, st.rejected, st.zero_refs, st.duplicate_refs, feed.live_orders());
 
     std::size_t books = 0, invalid = 0, crossed = 0, max_levels = 0;
     feed.for_each_book([&](std::uint16_t, const Book& b) {

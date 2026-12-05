@@ -206,3 +206,33 @@ TEST(FeedBooks, AppliesOrderLifecycle)
     EXPECT_EQ(feed.stats().replaces, 1u);
     EXPECT_EQ(feed.stats().unknown_refs, 1u);
 }
+
+// a corrupt or replayed feed must not leave unreachable orders in a book
+TEST(FeedBooks, RefusesZeroAndDuplicateRefs)
+{
+    std::vector<std::uint8_t> wire;
+    append_framed(wire, AddOrder{ .header = hdr(5), .order_reference_number = 0, .buy_sell_indicator = 'B',
+                                  .shares = 100, .stock = make_stock("XYZ"), .price = { 100'0000 } });
+    append_framed(wire, AddOrder{ .header = hdr(5), .order_reference_number = 7, .buy_sell_indicator = 'B',
+                                  .shares = 100, .stock = make_stock("XYZ"), .price = { 100'0000 } });
+    append_framed(wire, AddOrder{ .header = hdr(5), .order_reference_number = 7, .buy_sell_indicator = 'S',
+                                  .shares = 30, .stock = make_stock("XYZ"), .price = { 101'0000 } });
+    append_framed(wire, OrderDelete{ .header = hdr(5), .order_reference_number = 0 });
+
+    FeedBooks<> feed;
+    parse(wire, feed);
+
+    EXPECT_EQ(feed.stats().adds, 3u);
+    EXPECT_EQ(feed.stats().zero_refs, 1u);
+    EXPECT_EQ(feed.stats().duplicate_refs, 1u);
+    EXPECT_EQ(feed.stats().unknown_refs, 1u); // the delete of ref 0
+    EXPECT_EQ(feed.live_orders(), 1u);
+
+    const OrderBook* book = feed.find_book(5);
+    ASSERT_NE(book, nullptr);
+    EXPECT_TRUE(book->validate());
+    EXPECT_EQ(book->order_count(), 1u);
+    EXPECT_FALSE(book->best_bid()); // the first ref 7 left when its duplicate arrived
+    ASSERT_TRUE(book->best_ask());
+    EXPECT_EQ(book->best_ask()->quantity, 30u);
+}

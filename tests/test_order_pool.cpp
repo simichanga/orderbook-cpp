@@ -26,10 +26,22 @@ TEST(OrderPool, FreeMakesHandleStaleAndSlotIsReused)
 
     auto b = pool.alloc(Order{ .price = 7 });
     EXPECT_EQ(b.index, a.index);
-    EXPECT_EQ(b.generation, a.generation + 1);
+    EXPECT_EQ(b.generation, a.generation + 2); // +1 on free, +1 on alloc
     EXPECT_TRUE(pool.is_live(b));
     EXPECT_FALSE(pool.is_live(a));
     EXPECT_EQ(pool[Index{ b.index }].price, 7);
+}
+
+// a free slot must not accept any generation, including the one the next
+// alloc() will issue
+TEST(OrderPool, FreeSlotIsNeverLive)
+{
+    OrderPool pool;
+    auto a = pool.alloc(Order{ .price = 1, .quantity = 1, .remaining = 1 });
+    pool.free(Index{ a.index });
+    for (Generation g = a.generation; g < a.generation + 4; ++g)
+        EXPECT_FALSE(pool.is_live(OrderHandle{ a.index, g })) << g;
+    EXPECT_EQ(pool.count_occupied(), 0u);
 }
 
 TEST(OrderPool, FreeListIsLifo)

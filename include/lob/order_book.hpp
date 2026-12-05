@@ -145,7 +145,7 @@ public:
     {
         std::size_t seen = 0;
         return validate_side<Side::Buy>(seen) && validate_side<Side::Sell>(seen) &&
-               seen == pool_.live_count();
+               seen == pool_.live_count() && seen == pool_.count_occupied();
     }
 
 private:

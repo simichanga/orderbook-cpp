@@ -262,6 +262,29 @@ TYPED_TEST(OrderBookTest, StaleHandlesAreRejected)
     EXPECT_FALSE(this->book.cancel(OrderHandle{ 12345, 0 }));
 }
 
+// handles arrive from the wire (OrderHandle::from_bits), so the book has to
+// survive guessed ones: every generation near a freed slot's, with another
+// order resting at the same price that a bad unlink would orphan
+TYPED_TEST(OrderBookTest, GuessedHandlesOnAFreedSlotAreRejected)
+{
+    auto a = this->book.submit(limit(Side::Buy, 99, 10));
+    auto b = this->book.submit(limit(Side::Buy, 99, 7));
+    const OrderHandle h = *a.resting_handle;
+    ASSERT_TRUE(this->book.cancel(h));
+
+    for (Generation g = h.generation; g < h.generation + 4; ++g)
+    {
+        const OrderHandle guess{ h.index, g };
+        EXPECT_FALSE(this->book.cancel(guess)) << g;
+        EXPECT_FALSE(this->book.reduce(guess, 1)) << g;
+        EXPECT_FALSE(this->book.find(guess)) << g;
+        EXPECT_EQ(this->book.modify(guess, 98, 1).status, SubmitStatus::RejectedUnknownOrder) << g;
+    }
+    ASSERT_TRUE(this->book.validate());
+    EXPECT_EQ(this->book.best_bid()->quantity, 7u);
+    EXPECT_TRUE(this->book.find(*b.resting_handle));
+}
+
 TYPED_TEST(OrderBookTest, FilledOrderHandleIsStale)
 {
     auto a = this->book.submit(limit(Side::Sell, 100, 5));

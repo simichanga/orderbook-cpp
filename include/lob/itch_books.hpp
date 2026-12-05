@@ -39,8 +39,10 @@ struct FeedStats
     std::uint64_t cancels{};
     std::uint64_t deletes{};
     std::uint64_t replaces{};
-    std::uint64_t unknown_refs{}; // referenced an order we never saw (file started mid-session)
-    std::uint64_t rejected{};     // the book refused an add (e.g. outside a tick band)
+    std::uint64_t unknown_refs{};   // referenced an order we never saw (file started mid-session)
+    std::uint64_t rejected{};       // the book refused an add (e.g. outside a tick band)
+    std::uint64_t zero_refs{};      // an add with order reference 0, which no order can have
+    std::uint64_t duplicate_refs{}; // an add whose reference was already live; the older order is removed
 };
 
 template <typename Book = OrderBook>
@@ -152,6 +154,22 @@ private:
 
     void insert(std::uint16_t locate, std::uint64_t ref, Side side, std::uint32_t shares, Price4 price)
     {
+        // a feed we can't trust must not leave orders in a book that no
+        // later message can reach. ref 0 can't be stored (IdMap uses it for
+        // empty slots), and refs are unique for the day, so a repeat means a
+        // corrupt or replayed feed: the newer add wins and the older order
+        // leaves its book.
+        if (ref == 0)
+        {
+            ++stats_.zero_refs;
+            return;
+        }
+        if (const Entry* old = orders_.find(ref))
+        {
+            ++stats_.duplicate_refs;
+            book(old->locate).cancel(old->handle);
+            orders_.erase(ref);
+        }
         if (auto h = book(locate).add_resting(side, price.ticks(), shares))
             orders_.insert_or_assign(ref, Entry{ locate, *h });
         else

@@ -267,8 +267,14 @@ private:
         return static_cast<Quantity>(std::min<Volume>(avail, req.quantity));
     }
 
+    // takes a pool slot, then finds or creates the level, and either step can
+    // allocate. a throw from the level after the slot is taken would leave a
+    // live slot that no level links to, so this is noexcept: running out of
+    // memory here ends the process instead of leaving a corrupt book. that is
+    // the right call for an engine anyway (recover from the journal, don't
+    // trade on a damaged book) until it stops allocating after construction.
     template <Side S>
-    OrderHandle rest(Price price, Quantity original, Quantity remaining)
+    OrderHandle rest(Price price, Quantity original, Quantity remaining) noexcept
     {
         const OrderHandle h = pool_.alloc(Order{
             .price     = price,

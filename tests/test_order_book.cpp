@@ -1,5 +1,8 @@
 #include "book_types.hpp"
 
+#include <new>
+#include <utility>
+
 using namespace lob;
 using namespace lob::test;
 
@@ -401,6 +404,36 @@ TYPED_TEST(OrderBookTest, ReusesPoolSlots)
         ASSERT_TRUE(this->book.cancel(*r.resting_handle));
     }
     EXPECT_EQ(this->book.order_count(), 0u);
+}
+
+namespace {
+
+// level storage whose next new level throws, standing in for bad_alloc from
+// a std::map node or std::vector growth
+bool fail_next_level = false;
+
+template <Side S>
+struct FlakyLevels : MapLevels<S>
+{
+    using MapLevels<S>::MapLevels;
+
+    PriceLevel& get_or_create(Price p)
+    {
+        if (!this->find(p) && std::exchange(fail_next_level, false)) throw std::bad_alloc{};
+        return MapLevels<S>::get_or_create(p);
+    }
+};
+
+} // namespace
+
+// an allocation failure while an order rests would leave a pool slot that no
+// level links to, so it stops the process instead of corrupting the book
+TEST(OrderBookDeathTest, AllocationFailureWhileRestingIsFatal)
+{
+    BasicOrderBook<FlakyLevels> book;
+    book.submit(limit(Side::Buy, 100, 10));
+    fail_next_level = true;
+    EXPECT_DEATH(book.submit(limit(Side::Buy, 99, 5)), "bad_alloc");
 }
 
 // tick-book specific: the price band

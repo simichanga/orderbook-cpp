@@ -1,0 +1,67 @@
+name: fuzz
+
+# libFuzzer with ASan and UBSan: two minutes per target on every pull request
+# and push to master, half an hour per target every night. the corpus each
+# master run grows is cached and seeds the next run; a crash uploads the input
+# that caused it.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    name: libFuzzer / ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXXFLAGS: -stdlib=libc++
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 1800 || 120 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: fuzz_book
+            seeds: fuzz/corpus/book
+          - target: fuzz_itch
+            seeds: fuzz/corpus/itch
+    steps:
+      - uses: actions/checkout@v5
+      - name: tools
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 22
+          sudo apt-get install -y --no-install-recommends ninja-build libc++-22-dev libc++abi-22-dev
+          sudo ln -sf /usr/bin/clang-22 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
+      - name: configure
+        run: cmake --preset clang-fuzz
+      - name: build
+        run: cmake --build --preset clang-fuzz --target ${{ matrix.target }}
+      - name: restore corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: corpus
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+      - name: fuzz
+        run: |
+          mkdir -p corpus artifacts
+          ./build/clang-fuzz/fuzz/${{ matrix.target }} corpus ${{ matrix.seeds }} \
+            -max_total_time=$FUZZ_SECONDS -timeout=10 -artifact_prefix=artifacts/ -print_final_stats=1
+      - name: save corpus
+        if: always() && github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v4
+        with:
+          path: corpus
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+      - name: upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}-crashes
+          path: artifacts/

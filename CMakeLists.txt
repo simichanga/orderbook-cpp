@@ -11,6 +11,7 @@ option(LOB_BUILD_TESTS    "Build unit tests"            ${PROJECT_IS_TOP_LEVEL})
 option(LOB_BUILD_BENCH    "Build benchmarks"            ${PROJECT_IS_TOP_LEVEL})
 option(LOB_BUILD_TOOLS    "Build the ITCH replay tool"  ${PROJECT_IS_TOP_LEVEL})
 option(LOB_BUILD_EXAMPLES "Build the demo"              ${PROJECT_IS_TOP_LEVEL})
+option(LOB_BUILD_FUZZERS  "Build the libFuzzer targets (clang)" OFF)
 set(LOB_SANITIZE "" CACHE STRING "Sanitizers for our own targets, e.g. address,undefined or thread")
 
 if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -114,6 +115,10 @@ if(LOB_BUILD_TESTS)
     FetchContent_MakeAvailable(googletest)
 
     add_subdirectory(tests)
+endif()
+
+if(LOB_BUILD_TESTS OR LOB_BUILD_FUZZERS)
+    add_subdirectory(fuzz)
 endif()
 
 if(LOB_BUILD_BENCH)

@@ -17,9 +17,10 @@ jobs:
   fuzz:
     name: libFuzzer / ${{ matrix.target }}
     runs-on: ubuntu-24.04
+    # libstdc++, not libc++ like the other clang jobs: LLVM's packaged libFuzzer
+    # runtime is built against libstdc++ and does not link into a libc++ build
     env:
       CC: clang
-      CXXFLAGS: -stdlib=libc++
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 1800 || 120 }}
     strategy:
       fail-fast: false
@@ -35,7 +36,7 @@ jobs:
         run: |
           wget -q https://apt.llvm.org/llvm.sh
           sudo bash llvm.sh 22
-          sudo apt-get install -y --no-install-recommends ninja-build libc++-22-dev libc++abi-22-dev
+          sudo apt-get install -y --no-install-recommends ninja-build
           sudo ln -sf /usr/bin/clang-22 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-22 /usr/local/bin/clang++
       - name: configure

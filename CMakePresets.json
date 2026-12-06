@@ -29,6 +29,14 @@
       "name": "clang-asan",
       "inherits": "clang",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "LOB_SANITIZE": "address,undefined", "LOB_BUILD_BENCH": "OFF" }
+    },
+    {
+      "name": "clang-fuzz",
+      "inherits": "clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug", "CMAKE_CXX_FLAGS_DEBUG": "-g -O1", "LOB_SANITIZE": "address,undefined",
+        "LOB_BUILD_FUZZERS": "ON", "LOB_BUILD_TESTS": "OFF", "LOB_BUILD_BENCH": "OFF", "LOB_BUILD_TOOLS": "OFF", "LOB_BUILD_EXAMPLES": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -38,7 +46,8 @@
     { "name": "gcc-tsan", "configurePreset": "gcc-tsan" },
     { "name": "clang-debug", "configurePreset": "clang-debug" },
     { "name": "clang-release", "configurePreset": "clang-release" },
-    { "name": "clang-asan", "configurePreset": "clang-asan" }
+    { "name": "clang-asan", "configurePreset": "clang-asan" },
+    { "name": "clang-fuzz", "configurePreset": "clang-fuzz" }
   ],
   "testPresets": [
     { "name": "base", "hidden": true, "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" } },
